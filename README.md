@@ -8,6 +8,22 @@ No build step, no framework, no runtime dependencies, no API key, and no account
 
 ---
 
+## Screenshots
+
+![RepoScout desktop homepage — Find code worth building on](docs/screenshots/desktop-home.png)
+
+| Explore live GitHub repositories | Repository details |
+| --- | --- |
+| ![RepoScout repository search results](docs/screenshots/desktop-results.png) | ![RepoScout repository details dialog](docs/screenshots/details-dialog.png) |
+
+| Mobile home | Mobile results |
+| --- | --- |
+| <img src="docs/screenshots/mobile-home.png" alt="RepoScout mobile homepage" width="320" /> | <img src="docs/screenshots/mobile-results.png" alt="RepoScout mobile search results" width="320" /> |
+
+Screenshots show live data from the public GitHub search API.
+
+---
+
 ## Features
 
 - **Live GitHub search** via `GET https://api.github.com/search/repositories`

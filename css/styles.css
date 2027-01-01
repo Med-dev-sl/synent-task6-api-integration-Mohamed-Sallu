@@ -1571,6 +1571,15 @@ ol {
   text-align: center;
 }
 
+.state-card:focus {
+  outline: none;
+}
+
+.state-card:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 4px;
+}
+
 .state-card__icon {
   display: grid;
   place-items: center;

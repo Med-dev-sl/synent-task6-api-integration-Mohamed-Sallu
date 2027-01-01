@@ -92,7 +92,11 @@
     if (typeof value !== 'string' || !value.trim()) return null;
     let candidate = value.trim();
     if (!/^https?:\/\//i.test(candidate)) {
-      if (/\s/.test(candidate) || candidate.startsWith('/')) return null;
+      // Only treat bare host/path values as HTTPS; reject explicit non-HTTP
+      // schemes (ftp:, javascript:, mailto:, ...) and relative paths.
+      if (/^[a-z][a-z0-9+.-]*:/i.test(candidate) || /\s/.test(candidate) || candidate.startsWith('/')) {
+        return null;
+      }
       candidate = `https://${candidate}`;
     }
     try {
@@ -176,6 +180,25 @@
     return url.toString();
   }
 
+  function parseRetryAfter(value, now = Date.now()) {
+    if (!value) return null;
+    const seconds = Number(value);
+    if (Number.isFinite(seconds) && seconds > 0) return now + seconds * 1000;
+    const date = Date.parse(value);
+    return Number.isFinite(date) && date > now ? date : null;
+  }
+
+  function toRequestError(error, requestSignal, externalSignal) {
+    if (error instanceof ApiError) return error;
+    if (requestSignal.timedOut()) {
+      return new ApiError('The request to GitHub timed out.', { type: 'TIMEOUT', cause: error });
+    }
+    if (externalSignal && externalSignal.aborted) {
+      return new ApiError('The request was cancelled.', { type: 'ABORTED', cause: error });
+    }
+    return new ApiError('The network request to GitHub failed.', { type: 'NETWORK', cause: error });
+  }
+
   async function requestJson(url, { signal } = {}) {
     const requestSignal = createRequestSignal(signal, CONFIG.REQUEST_TIMEOUT_MS);
     let response;
@@ -191,23 +214,15 @@
       try {
         payload = await response.json();
       } catch (error) {
-        if (requestSignal.timedOut()) {
-          throw new ApiError('The request to GitHub timed out.', { type: 'TIMEOUT', cause: error });
+        // A body parse failure is only fatal if it was caused by a timeout/abort;
+        // otherwise leave payload null so status and payload checks handle it below.
+        if (requestSignal.timedOut() || (signal && signal.aborted)) {
+          throw toRequestError(error, requestSignal, signal);
         }
-        if (signal && signal.aborted) {
-          throw new ApiError('The request was cancelled.', { type: 'ABORTED', cause: error });
-        }
-        payload = null;
+        // Leave payload as null; status and shape checks below handle it.
       }
     } catch (error) {
-      if (error instanceof ApiError) throw error;
-      if (requestSignal.timedOut()) {
-        throw new ApiError('The request to GitHub timed out.', { type: 'TIMEOUT', cause: error });
-      }
-      if (signal && signal.aborted) {
-        throw new ApiError('The request was cancelled.', { type: 'ABORTED', cause: error });
-      }
-      throw new ApiError('The network request to GitHub failed.', { type: 'NETWORK', cause: error });
+      throw toRequestError(error, requestSignal, signal);
     } finally {
       requestSignal.cleanup();
     }
@@ -216,8 +231,8 @@
       const message = payload && typeof payload.message === 'string' ? payload.message : '';
       const remaining = response.headers.get('x-ratelimit-remaining');
       const resetHeader = Number(response.headers.get('x-ratelimit-reset'));
-      const resetAt = Number.isFinite(resetHeader) && resetHeader > 0 ? resetHeader * 1000 : null;
-      const retryAfter = Number(response.headers.get('retry-after')) || null;
+      const resetFromHeader = Number.isFinite(resetHeader) && resetHeader > 0 ? resetHeader * 1000 : null;
+      const resetAt = resetFromHeader || parseRetryAfter(response.headers.get('retry-after'));
       const isRateLimited =
         response.status === 429 ||
         (response.status === 403 && (remaining === '0' || /rate limit/i.test(message)));
@@ -241,7 +256,6 @@
         type: 'HTTP',
         status: response.status,
         resetAt,
-        retryAfter,
       });
     }
 

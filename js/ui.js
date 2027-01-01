@@ -6,7 +6,7 @@
   const U = RepoScout.utils;
 
   // Static, trusted SVG markup. API/user content is never assigned as HTML.
-  const ICONS = {
+  const ICONS = Object.freeze({
     arrowRight: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>',
     arrowUpRight: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M8 7h9v9"/></svg>',
     star: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8L12 3.6Z"/></svg>',
@@ -30,9 +30,11 @@
     smartphone: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/></svg>',
     shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v5.5c0 4.5 3.1 7.8 7.5 9.5 4.4-1.7 7.5-5 7.5-9.5V6L12 3Z"/><path d="m9 12 2 2 4-4"/></svg>',
     database: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5.5" rx="7.5" ry="3"/><path d="M4.5 5.5v6c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3v-6M4.5 11.5v6c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3v-6"/></svg>',
-  };
+  });
 
   let refs = {};
+  let pendingSearchFocus = false;
+  let fallbackFocusTarget = null;
 
   function el(tag, props, ...children) {
     const node = document.createElement(tag);
@@ -45,8 +47,6 @@
           node.className = value;
         } else if (key === 'text') {
           node.textContent = value;
-        } else if (key === 'trustedHtml') {
-          node.innerHTML = value;
         } else if (key === 'dataset') {
           for (const [dataKey, dataValue] of Object.entries(value)) {
             node.dataset[dataKey] = String(dataValue);
@@ -86,7 +86,11 @@
   }
 
   function icon(name) {
-    return el('span', { class: 'icon', 'aria-hidden': 'true', trustedHtml: ICONS[name] || '' });
+    const node = el('span', { class: 'icon', 'aria-hidden': 'true' });
+    // The only innerHTML assignment in the app, and its source is a frozen
+    // constant map of hand-written SVG icons — never API or user data.
+    node.innerHTML = ICONS[name] || '';
+    return node;
   }
 
   function createAvatar(repo, extraClass = '') {
@@ -262,9 +266,10 @@
     );
   }
 
-  function init({ categories, languages, sorts }) {
+  function init({ categories, languages, sorts, handlers = {} }) {
     refs = {
       header: document.getElementById('site-header'),
+      explore: document.getElementById('explore'),
       searchForm: document.getElementById('search-form'),
       searchInput: document.getElementById('search-input'),
       searchSubmit: document.getElementById('search-submit'),
@@ -310,21 +315,72 @@
       ...sorts.map((sort) => el('option', { value: sort.id, text: sort.label }))
     );
 
+    const invoke = (name, ...args) => {
+      const handler = handlers[name];
+      if (typeof handler === 'function') handler(...args);
+    };
+
+    refs.searchForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      invoke('onSearchSubmit');
+    });
+
+    // Fires when the native clear (×) control empties a search input.
+    refs.searchInput.addEventListener('search', () => {
+      if (!refs.searchInput.value.trim()) invoke('onSearchCleared');
+    });
+
+    refs.categoryList.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-category-id]');
+      if (button) invoke('onCategoryChange', button.dataset.categoryId);
+    });
+
+    refs.goodFirstToggle.addEventListener('click', () => invoke('onGoodFirstToggle'));
+    refs.languageSelect.addEventListener('change', () => invoke('onFilterChange'));
+    refs.sortSelect.addEventListener('change', () => invoke('onFilterChange'));
+    refs.resetFilters.addEventListener('click', () => invoke('onResetFilters'));
+
+    refs.resultsRegion.addEventListener('click', (event) => {
+      const trigger = event.target.closest('[data-action]');
+      if (!trigger || !refs.resultsRegion.contains(trigger)) return;
+      const { action, repoId } = trigger.dataset;
+      if (action === 'details') invoke('onDetails', repoId);
+      else invoke('onResultAction', action);
+    });
+
+    refs.resultsFooter.addEventListener('click', (event) => {
+      const trigger = event.target.closest('[data-action]');
+      if (!trigger || !refs.resultsFooter.contains(trigger)) return;
+      if (trigger.dataset.action === 'load-more' || trigger.dataset.action === 'retry-load-more') {
+        invoke('onLoadMore');
+      }
+    });
+
+    document.querySelectorAll('.suggestion-chip').forEach((button) => {
+      button.addEventListener('click', () => invoke('onSuggestionClick', button.dataset.suggestion || ''));
+    });
+
     refs.dialogClose.addEventListener('click', closeDialog);
     refs.dialog.addEventListener('click', (event) => {
       if (event.target === refs.dialog) closeDialog();
     });
-    refs.dialog.addEventListener('close', () => {
-      document.documentElement.classList.remove('dialog-open');
-    });
-
-    return refs;
+    refs.dialog.addEventListener('close', handleDialogClosed);
+    refs.dialog.addEventListener('keydown', handleDialogKeydown);
   }
 
   function setActiveCategory(categoryId) {
     refs.categoryList.querySelectorAll('.category-chip').forEach((button) => {
       button.setAttribute('aria-pressed', button.dataset.categoryId === categoryId ? 'true' : 'false');
     });
+  }
+
+  function getControls() {
+    return {
+      query: refs.searchInput.value,
+      language: refs.languageSelect.value,
+      goodFirstIssues: refs.goodFirstToggle.getAttribute('aria-pressed') === 'true',
+      sort: refs.sortSelect.value,
+    };
   }
 
   function setControls({ query, language, goodFirstIssues, sort }) {
@@ -334,10 +390,20 @@
     refs.goodFirstToggle.setAttribute('aria-pressed', goodFirstIssues ? 'true' : 'false');
   }
 
-  function toggleGoodFirst() {
-    const pressed = refs.goodFirstToggle.getAttribute('aria-pressed') !== 'true';
+  function setGoodFirst(pressed) {
     refs.goodFirstToggle.setAttribute('aria-pressed', pressed ? 'true' : 'false');
-    return pressed;
+  }
+
+  function prefersReducedMotion() {
+    return Boolean(global.matchMedia && global.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
+
+  function revealExplore() {
+    if (!refs.explore) return;
+    const rect = refs.explore.getBoundingClientRect();
+    if (rect.top > global.innerHeight * 0.35) {
+      refs.explore.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+    }
   }
 
   function setResetVisible(visible) {
@@ -364,6 +430,9 @@
   }
 
   function renderSkeleton(count = 6) {
+    // If the previous results contained focus (e.g. the user pressed "Try again"),
+    // remember to restore it once the new outcome renders.
+    pendingSearchFocus = refs.resultsRegion.contains(document.activeElement);
     const cards = Array.from({ length: count }, () => buildSkeletonCard());
     refs.resultsRegion.replaceChildren(
       el('div', { class: 'repo-grid', 'aria-hidden': 'true' }, cards),
@@ -377,6 +446,10 @@
     refs.resultsRegion.replaceChildren(
       el('div', { class: 'repo-grid' }, repositories.map((repo, index) => buildRepoCard(repo, index)))
     );
+    if (pendingSearchFocus) {
+      pendingSearchFocus = false;
+      focusCardDetailsAt(0);
+    }
   }
 
   function appendRepositories(repositories) {
@@ -422,16 +495,20 @@
       ? 'Nothing matched this exact combination. Try a broader keyword, a different language, or turn off the good-first-issue filter.'
       : 'This category came back empty. Try another lane or browse everything GitHub has to offer.';
 
-    refs.resultsRegion.replaceChildren(
-      el(
-        'div',
-        { class: 'state-card' },
-        el('span', { class: 'state-card__icon' }, icon('searchX')),
-        el('h3', { text: 'No repositories in this corner of GitHub' }),
-        el('p', { text: message }),
-        el('div', { class: 'state-card__actions' }, actions)
-      )
+    const card = el(
+      'div',
+      { class: 'state-card' },
+      el('span', { class: 'state-card__icon' }, icon('searchX')),
+      el('h3', { text: 'No repositories in this corner of GitHub' }),
+      el('p', { text: message }),
+      el('div', { class: 'state-card__actions' }, actions)
     );
+    refs.resultsRegion.replaceChildren(card);
+    if (pendingSearchFocus) {
+      pendingSearchFocus = false;
+      const action = card.querySelector('.state-card__actions .btn');
+      if (action) action.focus({ preventScroll: true });
+    }
   }
 
   function describeError(error) {
@@ -511,36 +588,38 @@
 
   function renderError(error) {
     const copy = describeError(error);
-    refs.resultsRegion.replaceChildren(
+    const focusInside = pendingSearchFocus || refs.resultsRegion.contains(document.activeElement);
+    pendingSearchFocus = false;
+    const card = el(
+      'div',
+      { class: 'state-card state-card--error', role: 'alert', tabindex: '-1' },
+      el('span', { class: 'state-card__icon' }, icon(copy.icon)),
+      el('h3', { text: copy.title }),
+      el('p', { text: copy.message }),
       el(
         'div',
-        { class: 'state-card state-card--error', role: 'alert' },
-        el('span', { class: 'state-card__icon' }, icon(copy.icon)),
-        el('h3', { text: copy.title }),
-        el('p', { text: copy.message }),
+        { class: 'state-card__actions' },
         el(
-          'div',
-          { class: 'state-card__actions' },
-          el(
-            'button',
-            { class: 'btn btn--primary', type: 'button', dataset: { action: 'retry' } },
-            icon('refresh'),
-            el('span', { text: 'Try again' })
-          ),
-          el(
-            'a',
-            {
-              class: 'btn btn--secondary',
-              href: 'https://github.com/explore',
-              target: '_blank',
-              rel: 'noopener noreferrer',
-            },
-            el('span', { text: 'Explore GitHub' }),
-            icon('arrowUpRight')
-          )
+          'button',
+          { class: 'btn btn--primary', type: 'button', dataset: { action: 'retry' } },
+          icon('refresh'),
+          el('span', { text: 'Try again' })
+        ),
+        el(
+          'a',
+          {
+            class: 'btn btn--secondary',
+            href: 'https://github.com/explore',
+            target: '_blank',
+            rel: 'noopener noreferrer',
+          },
+          el('span', { text: 'Explore GitHub' }),
+          icon('arrowUpRight')
         )
       )
     );
+    refs.resultsRegion.replaceChildren(card);
+    if (focusInside) card.focus({ preventScroll: true });
   }
 
   function renderFooter({ hasMore = false, loadingMore = false, remaining = 0, error = null } = {}) {
@@ -602,6 +681,21 @@
       return true;
     }
     return false;
+  }
+
+  function focusCardDetailsAt(index) {
+    const target = refs.resultsRegion.querySelectorAll('.repo-card__details')[index];
+    if (!target) return false;
+    target.focus({ preventScroll: true });
+    return true;
+  }
+
+  function focusLastCardDetails() {
+    const buttons = refs.resultsRegion.querySelectorAll('.repo-card__details');
+    const target = buttons[buttons.length - 1];
+    if (!target) return false;
+    target.focus({ preventScroll: true });
+    return true;
   }
 
   function buildActionLink({ href, label, iconName, primary = false }) {
@@ -721,22 +815,47 @@
     );
   }
 
+  function supportsModalDialog() {
+    return typeof refs.dialog.showModal === 'function';
+  }
+
+  function handleDialogKeydown(event) {
+    if (!supportsModalDialog() && event.key === 'Escape') {
+      event.preventDefault();
+      closeDialog();
+    }
+  }
+
+  function handleDialogClosed() {
+    document.documentElement.classList.remove('dialog-open');
+    if (fallbackFocusTarget) {
+      const target = fallbackFocusTarget;
+      fallbackFocusTarget = null;
+      if (target && typeof target.focus === 'function' && target.isConnected) {
+        target.focus({ preventScroll: true });
+      }
+    }
+  }
+
   function openDialog(repo) {
     refs.dialogContent.replaceChildren(buildDialogContent(repo));
     refs.dialogContent.scrollTop = 0;
-    if (typeof refs.dialog.showModal === 'function') {
+    if (supportsModalDialog()) {
       if (!refs.dialog.open) refs.dialog.showModal();
     } else {
+      fallbackFocusTarget = document.activeElement;
       refs.dialog.setAttribute('open', '');
+      refs.dialogClose.focus({ preventScroll: true });
     }
     document.documentElement.classList.add('dialog-open');
   }
 
   function closeDialog() {
-    if (typeof refs.dialog.close === 'function' && refs.dialog.open) {
+    if (supportsModalDialog() && typeof refs.dialog.close === 'function' && refs.dialog.open) {
       refs.dialog.close();
     } else {
       refs.dialog.removeAttribute('open');
+      handleDialogClosed();
     }
     document.documentElement.classList.remove('dialog-open');
   }
@@ -747,14 +866,16 @@
 
   RepoScout.ui = Object.freeze({
     init,
-    setActiveCategory,
+    getControls,
     setControls,
-    toggleGoodFirst,
+    setGoodFirst,
+    setActiveCategory,
     setResetVisible,
     setBusy,
     setSearchBusy,
     setCategoryTitle,
     setResultsMeta,
+    revealExplore,
     renderSkeleton,
     renderRepositories,
     appendRepositories,
@@ -762,6 +883,8 @@
     renderError,
     renderFooter,
     focusLoadMoreControl,
+    focusCardDetailsAt,
+    focusLastCardDetails,
     openDialog,
     closeDialog,
     announce,

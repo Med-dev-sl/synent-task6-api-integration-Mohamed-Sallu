@@ -5,6 +5,14 @@
   const { CONFIG, CATEGORIES, LANGUAGES, SORTS } = RepoScout;
   const { api, ui: UI, utils: U } = RepoScout;
 
+  const HISTORY_PUSH = 'push';
+  const HISTORY_REPLACE = 'replace';
+  const HISTORY_NONE = 'none';
+  const MAX_QUERY_LENGTH = 120;
+
+  // The single source of truth for filters and results. The DOM mirrors this
+  // state through the UI module; URL query parameters mirror the filters so
+  // searches can be shared, refreshed, and navigated with Back/Forward.
   const state = {
     categoryId: CONFIG.DEFAULT_CATEGORY_ID,
     query: '',
@@ -24,10 +32,16 @@
     requestSeq: 0,
   };
 
-  let refs = {};
+  // -------------------------------------------------------------------------
+  // State and filter helpers
+  // -------------------------------------------------------------------------
 
   function getCategory(id = state.categoryId) {
-    return CATEGORIES.find((category) => category.id === id) || CATEGORIES[0];
+    return (
+      CATEGORIES.find((category) => category.id === id) ||
+      CATEGORIES.find((category) => category.id === CONFIG.DEFAULT_CATEGORY_ID) ||
+      CATEGORIES[0]
+    );
   }
 
   function getSort(id = state.sort) {
@@ -38,11 +52,22 @@
     );
   }
 
-  function readFilters() {
-    state.query = refs.searchInput.value.trim();
-    state.language = refs.languageSelect.value;
-    state.goodFirstIssues = refs.goodFirstToggle.getAttribute('aria-pressed') === 'true';
-    state.sort = getSort(refs.sortSelect.value).id;
+  function getLanguage(value) {
+    return LANGUAGES.includes(value) ? value : '';
+  }
+
+  function sanitizeQuery(value) {
+    return String(value || '').trim().slice(0, MAX_QUERY_LENGTH);
+  }
+
+  function getFilterSnapshot() {
+    return {
+      categoryId: state.categoryId,
+      query: state.query,
+      language: state.language,
+      goodFirstIssues: state.goodFirstIssues,
+      sort: state.sort,
+    };
   }
 
   function hasActiveFilters() {
@@ -54,12 +79,78 @@
     );
   }
 
+  function syncFiltersFromControls() {
+    const controls = UI.getControls();
+    state.query = sanitizeQuery(controls.query);
+    state.language = getLanguage(controls.language);
+    state.goodFirstIssues = Boolean(controls.goodFirstIssues);
+    state.sort = getSort(controls.sort).id;
+  }
+
+  function applyFiltersToUI() {
+    UI.setControls(getFilterSnapshot());
+    UI.setActiveCategory(state.categoryId);
+    UI.setCategoryTitle(getCategory().label);
+    UI.setResetVisible(hasActiveFilters());
+  }
+
+  function readFiltersFromUrl() {
+    const params = new URLSearchParams(global.location.search);
+    const category = CATEGORIES.find((item) => item.id === params.get('category'));
+    state.categoryId = category ? category.id : CONFIG.DEFAULT_CATEGORY_ID;
+    state.query = sanitizeQuery(params.get('q'));
+    state.language = getLanguage(params.get('language') || '');
+    state.goodFirstIssues = params.get('gfi') === '1';
+    state.sort = getSort(params.get('sort') || CONFIG.DEFAULT_SORT_ID).id;
+  }
+
+  function buildUrlFromState() {
+    const params = new URLSearchParams();
+    if (state.categoryId !== CONFIG.DEFAULT_CATEGORY_ID) params.set('category', state.categoryId);
+    if (state.query) params.set('q', state.query);
+    if (state.language) params.set('language', state.language);
+    if (state.goodFirstIssues) params.set('gfi', '1');
+    if (state.sort !== CONFIG.DEFAULT_SORT_ID) params.set('sort', state.sort);
+    const query = params.toString();
+    const { pathname, hash } = global.location;
+    return `${pathname}${query ? `?${query}` : ''}${hash}`;
+  }
+
+  function syncUrl(mode) {
+    if (mode === HISTORY_NONE) return;
+    const nextUrl = buildUrlFromState();
+    const currentUrl = `${global.location.pathname}${global.location.search}${global.location.hash}`;
+    if (nextUrl === currentUrl) return;
+    try {
+      if (mode === HISTORY_PUSH) global.history.pushState({ reposcout: true }, '', nextUrl);
+      else if (mode === HISTORY_REPLACE) global.history.replaceState({ reposcout: true }, '', nextUrl);
+    } catch {
+      // History updates can be blocked for file:// documents or sandboxed frames.
+      // The app keeps working; only address-bar syncing is unavailable.
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Derived view data
+  // -------------------------------------------------------------------------
+
   function buildQuery() {
     const parts = [getCategory().query];
     if (state.goodFirstIssues) parts.push('good-first-issues:>0');
     if (state.language) parts.push(`language:"${state.language}"`);
     if (state.query) parts.push(state.query);
     return parts.join(' ');
+  }
+
+  function buildRequestParams(page) {
+    const sort = getSort();
+    return {
+      q: buildQuery(),
+      sort: sort.id,
+      order: sort.order,
+      page,
+      perPage: CONFIG.PER_PAGE,
+    };
   }
 
   function getTotal() {
@@ -105,25 +196,12 @@
     return state.items.find((repo) => String(repo.id) === String(id)) || null;
   }
 
-  function prefersReducedMotion() {
-    return global.matchMedia && global.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  }
+  // -------------------------------------------------------------------------
+  // Data loading
+  // -------------------------------------------------------------------------
 
-  function revealExplore() {
-    const explore = document.getElementById('explore');
-    if (!explore) return;
-    const rect = explore.getBoundingClientRect();
-    if (rect.top > global.innerHeight * 0.35) {
-      explore.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
-    }
-  }
-
-  async function runSearch() {
-    readFilters();
-
+  async function runSearch({ history = HISTORY_PUSH } = {}) {
     const category = getCategory();
-    const sort = getSort();
-
     const seq = ++state.requestSeq;
     if (state.activeController) state.activeController.abort();
     const controller = new AbortController();
@@ -139,6 +217,7 @@
     state.loadMoreError = null;
     state.error = null;
 
+    syncUrl(history);
     UI.setActiveCategory(state.categoryId);
     UI.setCategoryTitle(category.label);
     UI.setResetVisible(hasActiveFilters());
@@ -149,11 +228,7 @@
 
     try {
       const result = await api.searchRepositories({
-        q: buildQuery(),
-        sort: sort.id,
-        order: sort.order,
-        page: 1,
-        perPage: CONFIG.PER_PAGE,
+        ...buildRequestParams(1),
         signal: controller.signal,
       });
 
@@ -210,7 +285,6 @@
     state.loadingMore = true;
     state.loadMoreError = null;
 
-    const sort = getSort();
     const nextPage = state.page + 1;
     const previousCount = state.items.length;
 
@@ -218,11 +292,7 @@
 
     try {
       const result = await api.searchRepositories({
-        q: buildQuery(),
-        sort: sort.id,
-        order: sort.order,
-        page: nextPage,
-        perPage: CONFIG.PER_PAGE,
+        ...buildRequestParams(nextPage),
         signal: controller.signal,
       });
 
@@ -240,12 +310,7 @@
         state.reachedEnd = true;
         UI.renderFooter(getFooterState());
         UI.announce('No more repositories to load.');
-        if (!UI.focusLoadMoreControl()) {
-          const cards = refs.resultsRegion.querySelectorAll('.repo-card');
-          const lastCard = cards[cards.length - 1];
-          const target = lastCard && lastCard.querySelector('.repo-card__details');
-          if (target) target.focus({ preventScroll: true });
-        }
+        if (!UI.focusLoadMoreControl()) UI.focusLastCardDetails();
         return;
       }
 
@@ -255,12 +320,7 @@
       UI.renderFooter(getFooterState());
       UI.announce(`${fresh.length} more repositories loaded.`);
 
-      if (!UI.focusLoadMoreControl()) {
-        const cards = refs.resultsRegion.querySelectorAll('.repo-card');
-        const firstNewCard = cards[previousCount];
-        const target = firstNewCard && firstNewCard.querySelector('.repo-card__details');
-        if (target) target.focus({ preventScroll: true });
-      }
+      if (!UI.focusLoadMoreControl()) UI.focusCardDetailsAt(previousCount);
     } catch (error) {
       if (seq !== state.requestSeq || (error && error.type === 'ABORTED')) return;
 
@@ -273,134 +333,128 @@
     }
   }
 
+  // -------------------------------------------------------------------------
+  // User actions
+  // -------------------------------------------------------------------------
+
   function setDefaultFilters() {
     state.query = '';
     state.language = '';
     state.goodFirstIssues = false;
     state.sort = CONFIG.DEFAULT_SORT_ID;
-    UI.setControls({
-      query: state.query,
-      language: state.language,
-      goodFirstIssues: state.goodFirstIssues,
-      sort: state.sort,
-    });
   }
 
   function handleResetFilters() {
     setDefaultFilters();
-    runSearch();
+    applyFiltersToUI();
+    runSearch({ history: HISTORY_PUSH });
   }
 
   function handleBrowseAll() {
     state.categoryId = 'all';
     setDefaultFilters();
+    applyFiltersToUI();
+    runSearch({ history: HISTORY_PUSH });
+  }
+
+  function handleSearchSubmit() {
+    syncFiltersFromControls();
+    runSearch();
+    UI.revealExplore();
+  }
+
+  function handleSearchCleared() {
+    if (!state.query) return;
+    syncFiltersFromControls();
+    if (!state.query) runSearch();
+  }
+
+  function handleSuggestionClick(value) {
+    state.query = sanitizeQuery(value);
+    applyFiltersToUI();
+    runSearch();
+    UI.revealExplore();
+  }
+
+  function handleCategoryChange(categoryId) {
+    if (categoryId === state.categoryId || !CATEGORIES.some((item) => item.id === categoryId)) return;
+    state.categoryId = categoryId;
+    syncFiltersFromControls();
     runSearch();
   }
 
-  function handleResultsClick(event) {
-    const trigger = event.target.closest('[data-action]');
-    if (!trigger || !refs.resultsRegion.contains(trigger)) return;
+  function handleGoodFirstToggle() {
+    state.goodFirstIssues = !state.goodFirstIssues;
+    UI.setGoodFirst(state.goodFirstIssues);
+    syncFiltersFromControls();
+    runSearch();
+  }
 
-    switch (trigger.dataset.action) {
-      case 'details': {
-        const repo = findRepo(trigger.dataset.repoId);
-        if (repo) UI.openDialog(repo);
-        break;
-      }
-      case 'retry':
-        runSearch();
-        break;
-      case 'clear-filters':
-        handleResetFilters();
-        break;
-      case 'browse-all':
-        handleBrowseAll();
-        break;
-      default:
-        break;
+  function handleFilterChange() {
+    syncFiltersFromControls();
+    runSearch();
+  }
+
+  function handleDetails(repoId) {
+    const repo = findRepo(repoId);
+    if (repo) UI.openDialog(repo);
+  }
+
+  function handleResultAction(action) {
+    if (action === 'retry') {
+      syncFiltersFromControls();
+      runSearch();
+    } else if (action === 'clear-filters') {
+      handleResetFilters();
+    } else if (action === 'browse-all') {
+      handleBrowseAll();
     }
   }
 
-  function handleFooterClick(event) {
-    const trigger = event.target.closest('[data-action]');
-    if (!trigger || !refs.resultsFooter.contains(trigger)) return;
-
-    if (trigger.dataset.action === 'load-more' || trigger.dataset.action === 'retry-load-more') {
-      loadMore();
-    }
+  function handleLoadMore() {
+    loadMore();
   }
 
-  function updateHeader() {
-    refs.header.classList.toggle('is-scrolled', global.scrollY > 8);
+  function handlePopState() {
+    const previous = getFilterSnapshot();
+    readFiltersFromUrl();
+    const next = getFilterSnapshot();
+    applyFiltersToUI();
+    const filtersChanged = Object.keys(previous).some((key) => previous[key] !== next[key]);
+    if (filtersChanged) runSearch({ history: HISTORY_NONE });
   }
 
-  function bindEvents() {
-    global.addEventListener('scroll', updateHeader, { passive: true });
-    updateHeader();
-
-    refs.searchForm.addEventListener('submit', (event) => {
-      event.preventDefault();
-      runSearch();
-      revealExplore();
-    });
-
-    // Fires when the native clear (×) control empties a search input.
-    refs.searchInput.addEventListener('search', () => {
-      if (!refs.searchInput.value.trim() && state.query) runSearch();
-    });
-
-    refs.categoryList.addEventListener('click', (event) => {
-      const button = event.target.closest('[data-category-id]');
-      if (!button) return;
-      const nextId = button.dataset.categoryId;
-      if (nextId === state.categoryId) return;
-      state.categoryId = nextId;
-      runSearch();
-    });
-
-    refs.goodFirstToggle.addEventListener('click', () => {
-      UI.toggleGoodFirst();
-      runSearch();
-    });
-
-    refs.languageSelect.addEventListener('change', () => runSearch());
-    refs.sortSelect.addEventListener('change', () => runSearch());
-
-    refs.resetFilters.addEventListener('click', handleResetFilters);
-    refs.resultsRegion.addEventListener('click', handleResultsClick);
-    refs.resultsFooter.addEventListener('click', handleFooterClick);
-
-    document.querySelectorAll('.suggestion-chip').forEach((button) => {
-      button.addEventListener('click', () => {
-        refs.searchInput.value = button.dataset.suggestion || '';
-        runSearch();
-        revealExplore();
-      });
-    });
-  }
+  // -------------------------------------------------------------------------
+  // Bootstrap
+  // -------------------------------------------------------------------------
 
   function init() {
-    refs = UI.init({
-      categories: CATEGORIES,
-      languages: LANGUAGES,
-      sorts: SORTS,
-    });
-
     state.categoryId = CONFIG.DEFAULT_CATEGORY_ID;
     state.sort = CONFIG.DEFAULT_SORT_ID;
 
-    UI.setCategoryTitle(getCategory().label);
-    UI.setActiveCategory(state.categoryId);
-    UI.setControls({
-      query: state.query,
-      language: state.language,
-      goodFirstIssues: state.goodFirstIssues,
-      sort: state.sort,
+    UI.init({
+      categories: CATEGORIES,
+      languages: LANGUAGES,
+      sorts: SORTS,
+      handlers: {
+        onSearchSubmit: handleSearchSubmit,
+        onSearchCleared: handleSearchCleared,
+        onSuggestionClick: handleSuggestionClick,
+        onCategoryChange: handleCategoryChange,
+        onGoodFirstToggle: handleGoodFirstToggle,
+        onFilterChange: handleFilterChange,
+        onResetFilters: handleResetFilters,
+        onDetails: handleDetails,
+        onResultAction: handleResultAction,
+        onLoadMore: handleLoadMore,
+      },
     });
-    UI.setResetVisible(false);
 
-    bindEvents();
-    runSearch();
+    readFiltersFromUrl();
+    applyFiltersToUI();
+
+    global.addEventListener('popstate', handlePopState);
+    runSearch({ history: HISTORY_REPLACE });
   }
 
   if (document.readyState === 'loading') {

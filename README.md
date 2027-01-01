@@ -4,7 +4,7 @@
 
 RepoScout is a responsive, dependency-free web app that uses the public GitHub REST API to help developers discover APIs, libraries, and codebases they can build on or contribute to. Pick a category, search by keyword, filter by language, sort by popularity or freshness, and toggle “Good first issues” to focus on contribution-friendly projects.
 
-No build step, no framework, no API key, and no account required.
+No build step, no framework, no runtime dependencies, no API key, and no account required.
 
 ---
 
@@ -31,8 +31,10 @@ No build step, no framework, no API key, and no account required.
 - **Empty state** with ways to recover by clearing filters or browsing all repositories
 - **Load more** pagination with duplicate protection, focus management, and a 1,000-result cap notice
 - **Caching** in memory and `sessionStorage` (5-minute TTL) to reduce calls to GitHub’s 10-requests-per-minute anonymous search limit
+- **Shareable URL state** for category, query, language, good-first-issues, and sort, with Back/Forward navigation and graceful fallback on `file://`
 - **Responsive layout** tested from 320 px phones through wide desktops
-- **Accessible by default** using semantic landmarks, native controls, visible focus states, ARIA live regions, reduced-motion support, and a native `<dialog>`
+- **Accessible by default** using semantic landmarks, native controls, visible focus states, a single ARIA live region, reduced-motion support, and a native `<dialog>` with a fallback
+- **Automated quality gates**: unit tests, a real-browser end-to-end suite, ESLint, and CI
 
 ---
 
@@ -44,13 +46,13 @@ The app is plain HTML, CSS, and JavaScript. Because it uses classic scripts rath
 # Python 3
 python3 -m http.server 5173
 
-# or Node
-npx serve .
+# or via the npm helper
+npm start
 ```
 
 Then open <http://localhost:5173>.
 
-No install, build, or configuration is needed.
+No runtime install, build, or configuration is needed. Installing `node_modules` is optional and only required for the development tooling below.
 
 ---
 
@@ -58,17 +60,24 @@ No install, build, or configuration is needed.
 
 ```text
 .
-├── index.html              # Semantic page structure and static shell
+├── index.html                    # Semantic page structure and static shell
 ├── css/
-│   └── styles.css          # Design tokens, components, states, responsive rules
+│   └── styles.css                # Design tokens, components, states, responsive rules
 ├── js/
-│   ├── config.js           # API settings, categories, languages, sorts
-│   ├── utils.js            # Formatting, language colors, activity and URL helpers
-│   ├── api.js              # GitHub client: query URL, fetch, timeout, cache, errors, normalization
-│   ├── ui.js               # DOM rendering, safe element builder, skeletons, dialog, icons
-│   └── app.js              # State, orchestration, request lifecycle, event delegation
+│   ├── config.js                 # API settings, categories, languages, sorts
+│   ├── utils.js                  # Formatting, language colors, activity and URL helpers
+│   ├── api.js                    # GitHub client: query URL, fetch, timeout, cache, errors, normalization
+│   ├── ui.js                     # DOM rendering, refs/events, safe element builder, focus, dialog, icons
+│   └── app.js                    # State, orchestration, URL sync, request lifecycle
 ├── assets/
 │   └── favicon.svg
+├── tests/
+│   ├── unit/                     # Node test runner suites for config, utils, and API client
+│   └── e2e/                      # Zero-dependency Chrome DevTools Protocol suite + GitHub mock
+├── .github/workflows/ci.yml      # Lint, unit tests, and browser tests in CI
+├── eslint.config.mjs             # Flat ESLint config for browser scripts and Node tests
+├── package.json                  # Dev-only scripts and tooling; runtime stays dependency-free
+├── LICENSE
 └── README.md
 ```
 
@@ -89,10 +98,10 @@ Scripts are loaded in dependency order with `defer`:
 | `config.js` | Single source of truth for tunable values and filter options |
 | `utils.js` | Pure formatting/derivation helpers |
 | `api.js` | Network boundary. Builds the request, handles timeout and cancellation, translates HTTP failures into typed `ApiError`s, normalizes and sanitizes API data, and caches results |
-| `ui.js` | View boundary. All DOM creation lives here, built with `document.createElement` and `textContent` |
-| `app.js` | Controller. Owns state, coordinates search/load-more flows, prevents race conditions, manages focus, and wires events |
+| `ui.js` | View boundary. Owns DOM refs, node creation (`textContent` for all dynamic data), rendering, focus restoration, dialog behavior, and DOM event binding |
+| `app.js` | Controller. Holds the single source of truth for filters/results, coordinates search/load-more flows, prevents race conditions, syncs URL state, and passes action handlers to `ui.js` |
 
-Separation is deliberate: the API layer knows nothing about the DOM, the UI layer makes no network requests, and `app.js` is the only place that connects them.
+Separation is deliberate: the API layer knows nothing about the DOM, the UI layer makes no network requests and holds no search state, and `app.js` is the only place that connects them. `ui.js` registers DOM listeners once and invokes callbacks supplied by `app.js` (`onSearchSubmit`, `onFilterChange`, `onDetails`, `onLoadMore`, and so on), so controllers never reach into the DOM directly.
 
 ---
 
@@ -156,6 +165,27 @@ Repository names, descriptions, topics, and owners are untrusted data. The UI:
 
 Search responses are cached by full request URL in an in-memory `Map` and mirrored to `sessionStorage` with a 5-minute TTL. This is best-effort: storage can be unavailable in private mode, so failures are swallowed and the in-memory cache continues to work. Repeating a search or returning to a previously loaded page avoids additional GitHub calls.
 
+### URL state
+
+Filters are mirrored into the address bar so a search can be shared, refreshed, or navigated with browser Back/Forward. Defaults are omitted to keep URLs short:
+
+| Parameter | Meaning | Default (omitted) |
+| --- | --- | --- |
+| `category` | Category ID such as `security` or `all` | `api` |
+| `q` | Keyword query (trimmed, max 120 chars) | empty |
+| `language` | One of the configured languages | empty |
+| `gfi` | `1` when good-first-issues is enabled | off |
+| `sort` | `stars`, `forks`, or `updated` | `stars` |
+
+Unknown or malformed values fall back to defaults and are normalized away on load. Filter-changing actions push a history entry; initial load and normalization use `replaceState`; `popstate` re-applies filters and reruns the search without adding history. History calls are wrapped so the app still works when opened via `file://` or in sandboxed frames.
+
+### Accessibility and focus
+
+- One polite live region (`#sr-announcer`) announces result counts and errors; the visual result summary is not a second live region.
+- `aria-busy` on the results region and search button communicates loading without removing controls from the tab order.
+- When a retry or recovery action inside the results region triggers a render, focus moves to the new outcome (first result, error card, or primary empty-state action). Load-more keeps focus on the load-more control or moves to the first newly appended card.
+- The native `<dialog>` traps initial focus, closes on Escape, close button, or backdrop click, and restores focus to its trigger. Browsers without `showModal()` receive equivalent manual focus/Escape handling.
+
 ---
 
 ## GitHub API notes and limits
@@ -181,17 +211,36 @@ Fonts are loaded from Google Fonts with system fallbacks, so the app remains usa
 
 ---
 
-## Manual test checklist
+## Testing and development
+
+Dev tooling is dev-only; nothing under `node_modules` is loaded by the app.
+
+```bash
+npm ci                  # install locked dev dependencies (ESLint + test tooling)
+npm run lint            # ESLint across browser scripts and Node tests
+npm run test:unit       # Node's built-in test runner; fast, no browser needed
+npm run test:e2e        # real headless Chrome via the DevTools Protocol
+npm test                # unit + e2e
+```
+
+- **Unit tests** (`tests/unit/`) load `config.js`, `utils.js`, and `api.js` into isolated VM contexts and cover formatting, URL/host sanitization, normalization fallbacks, query serialization, caching (memory, `sessionStorage`, expiry, storage failures), typed errors, `Retry-After`/rate-limit resets, malformed responses, network failures, aborts, and timeouts.
+- **End-to-end tests** (`tests/e2e/`) serve the real app, launch headless Chrome, and intercept GitHub requests with a deterministic mock. They exercise loading, search, cache behavior, filters, suggestions, the details dialog, pagination and load-more recovery, empty/error states, deep links, URL normalization, Back/Forward history, responsive layouts at 1440/1024/768/390/320 px, XSS safety, focus management, and accessibility structure.
+- The e2e runner is dependency-free and looks for Chrome/Chromium in standard locations. Set `CHROME_PATH` to override it. Set `E2E_SCREENSHOTS_DIR` to save screenshots of each major state for visual review.
+- CI (`.github/workflows/ci.yml`) runs lint, unit tests, and the browser suite on every push and pull request.
+
+### Manual test checklist
 
 - Initial load shows skeletons, then repository cards and a result count
 - Search submit, suggestion chips, Enter key, and clearing the native search input all run a search
 - Category chips update the heading and query
 - “Good first issues,” language, and sort all combine correctly; reset restores defaults
+- Deep links restore controls/results; Back and Forward walk filter changes without adding entries
 - Load more appends cards, announces the new count, and hides when exhausted
 - Opening details shows links and stats; Escape, the close button, and backdrop click close it
 - Empty, rate-limit, validation, network, HTTP, and load-more error states all render and recover
 - Layout at 320, 390, 768, 1024, and 1440 px has no horizontal overflow
 - Keyboard-only navigation reaches all controls with a visible focus ring
+- Opening `index.html` directly from disk still works (URL sync may be unavailable)
 
 ---
 
